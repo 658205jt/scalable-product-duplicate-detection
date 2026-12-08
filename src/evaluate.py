@@ -5,6 +5,14 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import connected_components
 from src.preprocess import get_true_duplicate_pairs
 from src.simhash import CustomSimHash
+from src.msmp_plus import (
+    extract_product_features,
+    build_minhash_signatures,
+    choose_band_row_configs,
+    lsh_candidate_pairs,
+    compute_msm_dissimilarities,
+    adapted_single_linkage,
+)
 
 def compute_metrics(candidates: set, predicted: set, true_pairs: set, n_items: int):
     total = n_items * (n_items - 1) / 2
@@ -108,5 +116,65 @@ def run_bootstrap_experiment(products: list, n_bootstraps: int = 5, num_bits: in
             results[bands].append(compute_metrics(set(te_cands), pred_te, true_test, len(test_prods)))
 
         print(f"Bootstrap {b_idx + 1}/{n_bootstraps} finished ({time.perf_counter() - t_start:.1f}s)")
+
+    return results
+
+
+def run_msmp_plus_bootstrap_experiment(
+    products: list,
+    n_bootstraps: int = 5,
+    target_thresholds: list = None,
+    seed: int = 42,
+):
+    """Evaluate MSMP+ (Hartveld et al., 2018) on the exact same bootstrap splits."""
+    if target_thresholds is None:
+        target_thresholds = [0.15, 0.25, 0.35, 0.42, 0.48, 0.54, 0.60]
+
+    rng = np.random.default_rng(seed)
+    n_total = len(products)
+    results = {t: [] for t in target_thresholds}
+    t_start = time.perf_counter()
+
+    for b_idx in range(n_bootstraps):
+        train_idx = np.unique(rng.choice(n_total, size=n_total, replace=True))
+        test_idx = np.setdiff1d(np.arange(n_total), train_idx)
+        train_prods = [products[i] for i in train_idx]
+        test_prods = [products[i] for i in test_idx]
+
+        tr_feats = extract_product_features(train_prods)
+        te_feats = extract_product_features(test_prods)
+        sig_train = build_minhash_signatures(tr_feats, seed=seed + b_idx)
+        sig_test = build_minhash_signatures(te_feats, seed=seed + b_idx)
+
+        true_train = get_true_duplicate_pairs(train_prods)
+        true_test = get_true_duplicate_pairs(test_prods)
+
+        tr_cfgs = choose_band_row_configs(sig_train.shape[0], target_thresholds)
+        te_cfgs = choose_band_row_configs(sig_test.shape[0], target_thresholds)
+        sim_cache_tr, sim_cache_te = {}, {}
+
+        for idx, t in enumerate(target_thresholds):
+            b_tr, r_tr, _ = tr_cfgs[min(idx, len(tr_cfgs) - 1)]
+            b_te, r_te, _ = te_cfgs[min(idx, len(te_cfgs) - 1)]
+
+            tr_cands = lsh_candidate_pairs(sig_train, b_tr, r_tr)
+            tr_dissim = compute_msm_dissimilarities(tr_feats, tr_cands, sim_cache_tr)
+
+            best_eps, best_f1 = 0.5, -1.0
+            for eps in np.linspace(0.15, 0.80, 14):
+                pred_tr = adapted_single_linkage(len(train_prods), tr_dissim, float(eps))
+                f1_tr = compute_metrics(tr_cands, pred_tr, true_train, len(train_prods))['F1']
+                if f1_tr > best_f1:
+                    best_f1, best_eps = f1_tr, float(eps)
+
+            te_cands = lsh_candidate_pairs(sig_test, b_te, r_te)
+            te_dissim = compute_msm_dissimilarities(te_feats, te_cands, sim_cache_te)
+            pred_te = adapted_single_linkage(len(test_prods), te_dissim, best_eps)
+            metrics = compute_metrics(te_cands, pred_te, true_test, len(test_prods))
+            metrics['b'] = b_te
+            metrics['r'] = r_te
+            results[t].append(metrics)
+
+        print(f"MSMP+ Bootstrap {b_idx + 1}/{n_bootstraps} finished ({time.perf_counter() - t_start:.1f}s)")
 
     return results

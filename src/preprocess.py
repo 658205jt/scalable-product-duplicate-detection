@@ -26,6 +26,8 @@ def load_dataset(filepath: str, title_weight: int = 3):
             products.append({
                 'modelID': model_id,
                 'shop': item.get('shop', ''),
+                'title': item.get('title', ''),
+                'featuresMap': item.get('featuresMap', {}),
                 'text': ' '.join([title] * title_weight + kv).strip()
             })
     return products
