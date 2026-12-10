@@ -11,6 +11,8 @@ def save_results(
     out_dir: str = 'results',
     msmp_results: dict = None,
     msmp_thresholds: list = None,
+    simhash_max_r: int = 18,
+    msmp_max_r: int = 11,
 ):
     os.makedirs(out_dir, exist_ok=True)
     rows = []
@@ -26,7 +28,10 @@ def save_results(
         })
 
     rows_desc = sorted(rows, key=lambda x: x['frac_comp'], reverse=True)
-    rows_asc = sorted(rows, key=lambda x: x['frac_comp'])
+    rows_asc = sorted(
+        [r for r in rows if simhash_max_r is None or r['r'] <= simhash_max_r],
+        key=lambda x: x['frac_comp'],
+    )
 
     with open(os.path.join(out_dir, 'metrics.csv'), 'w', newline='') as f:
         writer = csv.DictWriter(f, fieldnames=rows_desc[0].keys())
@@ -55,7 +60,10 @@ def save_results(
             writer = csv.DictWriter(f, fieldnames=msmp_rows[0].keys())
             writer.writeheader()
             writer.writerows(msmp_rows)
-        msmp_asc = sorted(msmp_rows, key=lambda x: x['frac_comp'])
+        msmp_asc = sorted(
+            [r for r in msmp_rows if msmp_max_r is None or r['r'] <= msmp_max_r],
+            key=lambda x: x['frac_comp'],
+        )
 
     table_idx = np.linspace(0, len(rows_desc) - 1, min(8, len(rows_desc)), dtype=int)
     with open(os.path.join(out_dir, 'table.tex'), 'w') as f:
@@ -76,7 +84,6 @@ def save_results(
     plt.rcParams.update({'font.size': 10, 'axes.grid': True, 'grid.alpha': 0.3})
     fig, axes = plt.subplots(2, 2, figsize=(10.5, 8.0), dpi=300)
 
-    # Top-left: Pair Completeness vs FracComp
     ax = axes[0, 0]
     ax.plot(fc, [r['PC'] for r in rows_asc], '-', label='SimHash (Ours)', color='#1f77b4', linewidth=2.0)
     if msmp_asc:
@@ -87,33 +94,28 @@ def save_results(
     ax.set_ylim(0, 1.05)
     ax.legend(loc='lower right', fontsize=8)
 
-    # Top-right: Pair Quality vs FracComp (0 to 0.2, step 0.02; y: 0 to 0.2)
     ax = axes[0, 1]
     ax.plot(fc, [r['PQ'] for r in rows_asc], '-', label='SimHash (Ours)', color='#d62728', linewidth=2.0)
     if msmp_asc:
         ax.plot(msmp_fc, [r['PQ'] for r in msmp_asc], '--', label='MSMP+ (Benchmark)', color='#444444', linewidth=1.8)
     ax.set_xlabel('Fraction of Comparisons')
     ax.set_ylabel('Pair Quality ($PQ$)')
-    ax.set_xlim(0, 0.2)
-    ax.set_xticks(np.arange(0, 0.201, 0.02))
-    ax.set_ylim(0, 0.2)
-    ax.tick_params(axis='x', labelsize=8)
+    ax.set_xlim(0, 0.10)
+    ax.set_xticks(np.arange(0, 0.101, 0.02))
+    ax.set_ylim(0, 0.12)
     ax.legend(loc='upper right', fontsize=8)
 
-    # Bottom-left: F1* vs FracComp (0 to 0.2, step 0.02; y: 0 to 0.2)
     ax = axes[1, 0]
     ax.plot(fc, [r['F1_star'] for r in rows_asc], '-', label='SimHash (Ours)', color='#ff7f0e', linewidth=2.0)
     if msmp_asc:
         ax.plot(msmp_fc, [r['F1_star'] for r in msmp_asc], '--', label='MSMP+ (Benchmark)', color='#444444', linewidth=1.8)
     ax.set_xlabel('Fraction of Comparisons')
-    ax.set_ylabel('Blocking Harmonic Mean ($F_1^*$)')
-    ax.set_xlim(0, 0.2)
-    ax.set_xticks(np.arange(0, 0.201, 0.02))
-    ax.set_ylim(0, 0.2)
-    ax.tick_params(axis='x', labelsize=8)
+    ax.set_ylabel('$F_1^*$ Score')
+    ax.set_xlim(0, 0.10)
+    ax.set_xticks(np.arange(0, 0.101, 0.02))
+    ax.set_ylim(0, 0.12)
     ax.legend(loc='upper right', fontsize=8)
 
-    # Bottom-right: Effectiveness-efficiency frontier (Final F1)
     ax = axes[1, 1]
     ax.plot(fc, [r['F1'] for r in rows_asc], '-', color='#2ca02c', linewidth=2.0, label='SimHash (Ours)')
     if msmp_asc:
@@ -132,3 +134,4 @@ def save_results(
     plt.savefig(os.path.join(out_dir, 'lsh_curves.png'))
     plt.close(fig)
     print(f"\nSaved metrics.csv, table.tex, and lsh_curves.pdf/.png to '{out_dir}/'")
+```[cite: 9, 13]
