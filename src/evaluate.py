@@ -14,6 +14,7 @@ from src.msmp_plus import (
     adapted_single_linkage,
 )
 
+
 def compute_metrics(candidates: set, predicted: set, true_pairs: set, n_items: int):
     total = n_items * (n_items - 1) / 2
     frac_comp = len(candidates) / total if total else 0.0
@@ -30,6 +31,11 @@ def compute_metrics(candidates: set, predicted: set, true_pairs: set, n_items: i
     f1 = (2 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
     return {'frac_comp': frac_comp, 'PQ': pq, 'PC': pc, 'F1_star': f1_star, 'F1': f1}
 
+
+def generate_simhash_configs(num_bits: int = 256, max_r: int = 41) -> list[tuple[int, int]]:
+    return [(num_bits // r, r) for r in range(1, max_r + 1) if num_bits // r >= 1]
+
+
 def precompute_token_sets(products: list):
     alnum, inches, hzs = [], [], []
     for p in products:
@@ -40,23 +46,25 @@ def precompute_token_sets(products: list):
                       and not w.endswith(('inch', 'hz')) and w not in ('1080p', '720p', '480p', '1080i', '3d', '4k')})
     return alnum, inches, hzs
 
-def pair_similarities(X, products: list, cand_list: list) -> np.ndarray:
+
+def pair_similarities_cached(X, alnum, inches, hzs, cand_list: list, cache: dict) -> np.ndarray:
     if not cand_list:
         return np.array([])
-    rows = [i for i, _ in cand_list]
-    cols = [j for _, j in cand_list]
-    cos_sims = np.asarray(X[rows].multiply(X[cols]).sum(axis=1)).ravel()
+    missing = [pair for pair in cand_list if pair not in cache]
+    if missing:
+        rows = [i for i, _ in missing]
+        cols = [j for _, j in missing]
+        cos_sims = np.asarray(X[rows].multiply(X[cols]).sum(axis=1)).ravel()
+        for idx, (i, j) in enumerate(missing):
+            if (inches[i] and inches[j] and not (inches[i] & inches[j])) or \
+               (hzs[i] and hzs[j] and not (hzs[i] & hzs[j])):
+                cache[(i, j)] = 0.0
+            else:
+                a1, a2 = alnum[i], alnum[j]
+                mod_jac = len(a1 & a2) / len(a1 | a2) if (a1 | a2) else 0.0
+                cache[(i, j)] = 0.65 * mod_jac + 0.35 * float(cos_sims[idx])
+    return np.array([cache[pair] for pair in cand_list], dtype=np.float64)
 
-    alnum, inches, hzs = precompute_token_sets(products)
-    scores = np.zeros(len(cand_list), dtype=np.float64)
-    for idx, (i, j) in enumerate(cand_list):
-        if (inches[i] and inches[j] and not (inches[i] & inches[j])) or \
-           (hzs[i] and hzs[j] and not (hzs[i] & hzs[j])):
-            continue
-        a1, a2 = alnum[i], alnum[j]
-        mod_jac = len(a1 & a2) / len(a1 | a2) if (a1 | a2) else 0.0
-        scores[idx] = 0.65 * mod_jac + 0.35 * cos_sims[idx]
-    return scores
 
 def cluster_pairs(n_items: int, cand_list: list, sims: np.ndarray, threshold: float, shops: list) -> set:
     if not cand_list:
@@ -70,14 +78,15 @@ def cluster_pairs(n_items: int, cand_list: list, sims: np.ndarray, threshold: fl
     _, labels = connected_components(adj, directed=False)
     return {(i, j) for i, j in cand_list if labels[i] == labels[j] and shops[i] != shops[j]}
 
-def run_bootstrap_experiment(products: list, n_bootstraps: int = 5, num_bits: int = 240,
-                             band_configs: list = None, ngram_range: tuple = (3, 4), seed: int = 42):
-    if band_configs is None:
-        band_configs = [48, 40, 30, 24, 20, 16]
+
+def run_bootstrap_experiment(products: list, n_bootstraps: int = 5, num_bits: int = 1000,
+                             band_row_configs: list = None, ngram_range: tuple = (3, 4), seed: int = 42):
+    if band_row_configs is None:
+        band_row_configs = generate_simhash_configs(num_bits=num_bits, n_configs=40)
 
     rng = np.random.default_rng(seed)
     n_total = len(products)
-    results = {b: [] for b in band_configs}
+    results = {cfg: [] for cfg in band_row_configs}
     t_start = time.perf_counter()
 
     for b_idx in range(n_bootstraps):
@@ -95,13 +104,17 @@ def run_bootstrap_experiment(products: list, n_bootstraps: int = 5, num_bits: in
         tr_shops = [p['shop'] for p in train_prods]
         te_shops = [p['shop'] for p in test_prods]
 
+        tr_alnum, tr_inches, tr_hzs = precompute_token_sets(train_prods)
+        te_alnum, te_inches, te_hzs = precompute_token_sets(test_prods)
+        tr_cache, te_cache = {}, {}
+
         simhash = CustomSimHash(num_bits=num_bits, seed=seed + b_idx)
         sig_train = simhash.fit_transform(X_train)
         sig_test = simhash.fit_transform(X_test)
 
-        for bands in band_configs:
-            tr_cands = list(simhash.get_candidate_pairs(sig_train, bands, tr_shops))
-            tr_sims = pair_similarities(X_train, train_prods, tr_cands)
+        for bands, rows in band_row_configs:
+            tr_cands = list(simhash.get_candidate_pairs(sig_train, bands, rows, tr_shops))
+            tr_sims = pair_similarities_cached(X_train, tr_alnum, tr_inches, tr_hzs, tr_cands, tr_cache)
 
             best_th, best_f1 = 0.5, -1.0
             for th in np.linspace(0.35, 0.85, 21):
@@ -110,12 +123,12 @@ def run_bootstrap_experiment(products: list, n_bootstraps: int = 5, num_bits: in
                 if f1_tr > best_f1:
                     best_f1, best_th = f1_tr, th
 
-            te_cands = list(simhash.get_candidate_pairs(sig_test, bands, te_shops))
-            te_sims = pair_similarities(X_test, test_prods, te_cands)
+            te_cands = list(simhash.get_candidate_pairs(sig_test, bands, rows, te_shops))
+            te_sims = pair_similarities_cached(X_test, te_alnum, te_inches, te_hzs, te_cands, te_cache)
             pred_te = cluster_pairs(len(test_prods), te_cands, te_sims, best_th, te_shops)
-            results[bands].append(compute_metrics(set(te_cands), pred_te, true_test, len(test_prods)))
+            results[(bands, rows)].append(compute_metrics(set(te_cands), pred_te, true_test, len(test_prods)))
 
-        print(f"Bootstrap {b_idx + 1}/{n_bootstraps} finished ({time.perf_counter() - t_start:.1f}s)")
+        print(f"SimHash Bootstrap {b_idx + 1}/{n_bootstraps} finished ({time.perf_counter() - t_start:.1f}s)")
 
     return results
 
@@ -128,7 +141,7 @@ def run_msmp_plus_bootstrap_experiment(
 ):
     """Evaluate MSMP+ (Hartveld et al., 2018) on the exact same bootstrap splits."""
     if target_thresholds is None:
-        target_thresholds = [0.15, 0.25, 0.35, 0.42, 0.48, 0.54, 0.60]
+        target_thresholds = np.round(np.linspace(0.08, 0.72, 45), 4).tolist()
 
     rng = np.random.default_rng(seed)
     n_total = len(products)
